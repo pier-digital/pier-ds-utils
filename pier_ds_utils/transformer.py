@@ -6,9 +6,39 @@ import pandas as pd
 from sklearn.base import BaseEstimator, TransformerMixin
 
 
-class BaseCustomTransformer(BaseEstimator, TransformerMixin):
+class BaseCustomTransformer(TransformerMixin, BaseEstimator):
     def set_output(self, transform: str = "pandas") -> BaseEstimator:
         return self
+
+    def _record_input(self, X):
+        self.n_features_in_ = X.shape[1]
+        if isinstance(X, pd.DataFrame):
+            self.feature_names_in_ = np.asarray(X.columns, dtype=object)
+        return self
+
+    def set_params(self, **params):
+        # Existing transformers expose private constructor attributes through
+        # get_params. Keep these in sync with sklearn's public parameter setters.
+        super().set_params(**params)
+        for name, value in params.items():
+            if (
+                "__" not in name
+                and hasattr(self, "_" + name)
+                and not isinstance(getattr(type(self), name, None), property)
+            ):
+                setattr(self, "_" + name, value)
+        return self
+
+    def get_feature_names_out(self, input_features=None):
+        if input_features is None:
+            input_features = getattr(self, "feature_names_in_", None)
+        if input_features is None:
+            raise ValueError("Fit with a DataFrame or provide input_features.")
+        names = list(input_features)
+        output = self.get_params(deep=False).get("output_column")
+        if output is not None and output not in names:
+            names.append(output)
+        return np.asarray(names, dtype=object)
 
 
 class CustomDiscreteCategorizer(BaseCustomTransformer):
@@ -75,6 +105,7 @@ class CustomDiscreteCategorizer(BaseCustomTransformer):
 
     def get_params(self, deep: bool = True) -> dict:
         return {
+            "column": self._column,
             "categories": self.categories_,
             "labels": self.labels_,
             "default_value": self._default_value,
@@ -83,7 +114,7 @@ class CustomDiscreteCategorizer(BaseCustomTransformer):
         }
 
     def fit(self, X, y=None):
-        return self
+        return self._record_input(X)
 
     def transform(self, X):
         values = X[self._column].copy()
@@ -110,6 +141,7 @@ class CustomIntervalCategorizer(BaseCustomTransformer):
         default_value: typing.Any = None,
         output_column: typing.Optional[str] = None,
         output_type: typing.Union[str, type] = "object",
+        closed: str = "left",
     ):
         """
         Custom transformer to categorize a numeric column into intervals.
@@ -121,7 +153,7 @@ class CustomIntervalCategorizer(BaseCustomTransformer):
         intervals: list of tuples
             List of intervals to be used for categorization. Each interval must be a tuple with two elements.
             The first element must be smaller than the second. The comparison is inclusive for the first element (>=)
-            and exclusive for the second (<).
+            and exclusive for the second (<) by default. Use closed="right" for (a, b].
         labels: list
             List of labels to be used for categorization. Must have the same length as intervals.
         default_value: any
@@ -132,6 +164,9 @@ class CustomIntervalCategorizer(BaseCustomTransformer):
             Dtype of the output column, any value accepted by pandas.Series.astype (e.g. "object", "category",
             "float", "string"). Defaults to "object". Unmatched values without a default_value stay NaN, so
             integer types that cannot hold NaN (e.g. "int") will raise.
+        closed: str
+            Which endpoints are included: "left", "right", "both", or "neither".
+            Overlapping intervals retain the existing last-match-wins behavior.
         """
         if len(intervals) != len(labels):
             raise ValueError("Number of intervals must be the same as number of labels")
@@ -159,6 +194,7 @@ class CustomIntervalCategorizer(BaseCustomTransformer):
         self._default_value = default_value
         self._output_column = output_column
         self._output_type = output_type
+        self._closed = closed
 
     @property
     def column_(self) -> str:
@@ -199,17 +235,32 @@ class CustomIntervalCategorizer(BaseCustomTransformer):
             "output_column": self.output_column_,
             "column": self.column_,
             "output_type": self.output_type_,
+            "closed": getattr(self, "_closed", getattr(self, "closed", "left")),
         }
 
     def fit(self, X, y=None):
-        return self
+        return self._record_input(X)
 
     def transform(self, X):
+        X = X.copy()
+        closed = getattr(self, "_closed", getattr(self, "closed", "left"))
+        if closed not in {"left", "right", "both", "neither"}:
+            raise ValueError("closed must be left, right, both, or neither")
         values = X[self.column_].astype(float).copy()
         output = pd.Series(np.nan, index=X.index, dtype="object")
 
         for interval, label in zip(self.intervals_, self.labels_):
-            output.loc[(values >= interval[0]) & (values < interval[1]),] = label
+            lower = (
+                values >= interval[0]
+                if closed in {"left", "both"}
+                else values > interval[0]
+            )
+            upper = (
+                values <= interval[1]
+                if closed in {"right", "both"}
+                else values < interval[1]
+            )
+            output.loc[lower & upper] = label
 
         if self.default_value_ is not None:
             output.fillna(self.default_value_, inplace=True)
@@ -300,7 +351,7 @@ class CustomIntervalCategorizerByCategory(BaseCustomTransformer):
         }
 
     def fit(self, X, y=None):
-        return self
+        return self._record_input(X)
 
     def transform(self, X):
         output = pd.Series(np.nan, index=X.index, dtype="object")
@@ -402,9 +453,10 @@ class CustomMathOperation(BaseCustomTransformer):
         }
 
     def fit(self, X, y=None):
-        return self
+        return self._record_input(X)
 
     def transform(self, X):
+        X = X.copy()
         op = self._OPERATIONS[self._operation]
         X[self.get_output_column()] = op(X[self._column_a], X[self._column_b])
         return X
@@ -485,9 +537,10 @@ class CustomMathOperationByConstant(BaseCustomTransformer):
         }
 
     def fit(self, X, y=None):
-        return self
+        return self._record_input(X)
 
     def transform(self, X):
+        X = X.copy()
         op = self._OPERATIONS[self._operation]
         if self._invert_order:
             X[self.get_output_column()] = op(self._constant, X[self._column])
@@ -559,7 +612,7 @@ class CustomRounder(BaseCustomTransformer):
         }
 
     def fit(self, X, y=None):
-        return self
+        return self._record_input(X)
 
     def transform(self, X):
         factor = 10.0**self._decimals
@@ -573,15 +626,46 @@ class CustomRounder(BaseCustomTransformer):
 
 
 class LogTransformer(BaseCustomTransformer):
-    """Calculates the natural logarithm of the input data. This transformer is useful for transforming skewed data into a more normal distribution."""
+    """Natural logarithm with an optional offset and output column names.
+
+    offset=0 preserves log(x); offset=1 uses np.log1p(x) for numerical
+    accuracy near zero. Other finite offsets compute log(x + offset).
+    """
+
+    def __init__(self, offset=0.0, output_columns=None):
+        self.offset = offset
+        self.output_columns = output_columns
+
+    def get_params(self, deep=True):
+        return {
+            "offset": getattr(self, "offset", 0.0),
+            "output_columns": getattr(self, "output_columns", None),
+        }
 
     def fit(self, X, y=None):
-        # No fitting needed for this transformer
-        return self
+        return self._record_input(X)
 
     def transform(self, X):
-        # Apply log transformation (ensure values are positive for log)
-        return X.apply(np.log, axis=1)
+        offset = getattr(self, "offset", 0.0)
+        if not np.isfinite(offset):
+            raise ValueError("offset must be finite")
+        out = np.log1p(X) if offset == 1 else np.log(X + offset)
+        names = getattr(self, "output_columns", None)
+        if names is not None:
+            if len(names) != X.shape[1]:
+                raise ValueError(
+                    "output_columns must match the number of input columns"
+                )
+            out.columns = list(names)
+        return out
+
+    def get_feature_names_out(self, input_features=None):
+        names = getattr(self, "output_columns", None)
+        return (
+            np.asarray(names, dtype=object)
+            if names is not None
+            else super().get_feature_names_out(input_features)
+        )
 
 
 class BoundariesTransformer(BaseCustomTransformer):
@@ -637,7 +721,7 @@ class BoundariesTransformer(BaseCustomTransformer):
         }
 
     def fit(self, X, y=None):
-        return self
+        return self._record_input(X)
 
     def transform(self, X):
         X = X.copy()
@@ -733,7 +817,7 @@ class CustomBinarizer(BaseCustomTransformer):
         }
 
     def fit(self, X, y=None):
-        return self
+        return self._record_input(X)
 
     def transform(self, X):
         mask = self._CONDITIONS[self._condition](X, self._threshold)

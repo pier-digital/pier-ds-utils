@@ -6,6 +6,82 @@ estimators.
 Found a bug or have a feature request?
 [Open an issue](https://github.com/pier-digital/pier-ds-utils/issues/new/choose)!
 
+## Explicit inference pipelines
+
+The components in `pier_ds_utils.frame_transformer` let a pipeline describe its
+prediction steps without embedding application functions in `FunctionTransformer`.
+They accept pandas DataFrames, preserve row order/index, and do not mutate inputs.
+
+| Component | Behavior |
+| --- | --- |
+| `ColumnSelector(columns=None, rename=None)` | Select/reorder/rename columns; a copy with all columns when `columns=None`. Missing required columns raise. |
+| `NumericTransformer(errors="coerce", replace_infinite=True, dtype="float64")` | Convert numeric values and handle invalid or infinite values explicitly. |
+| `StringTransformer(columns=None, strip=True, empty_to_nan=True, lowercase=False)` | Convert selected columns to strings while preserving missing values. |
+| `MissingCountTransformer(output_column="missing_count", normalize=False)` | Count missing inputs per row, or return their fraction. A single input gives a missingness indicator. |
+| `LogitTransformer(epsilon=1e-12)` | Convert to float64, clip probabilities, then calculate log odds. Also accepts 2-D arrays. |
+
+Existing components support additional inference use cases:
+
+- `LogTransformer(offset=1, output_columns=None)` uses `np.log1p` without losing
+  accuracy near zero. The default `offset=0` retains the original `log(x)`.
+- `CustomIntervalCategorizer(..., closed="right")` supports `(a, b]` intervals.
+  The default remains `closed="left"`, or `[a, b)`. `both` and `neither` are also
+  supported; if intervals overlap, the last matching interval still wins.
+- `PredictProbaSelector(model, column=1).transform(X)` returns a 2-D probability
+  column for a subsequent pipeline step. Its existing `predict_proba` output is
+  retained. `column=None` in `transform` keeps all probability columns.
+- `ProbabilityClipClassifier(model, epsilon=1e-12)` bounds a binary classifier's
+  output probabilities. It does not fit a calibration method or choose a threshold.
+
+Example of reusable feature transformations:
+
+```python
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from pier_ds_utils.frame_transformer import (
+    ColumnSelector, MissingCountTransformer, NumericTransformer,
+)
+from pier_ds_utils.transformer import LogTransformer
+
+features = Pipeline([
+    ("numeric", NumericTransformer()),
+    ("derive", ColumnTransformer([
+        ("original", ColumnSelector(), ["amount", "duration"]),
+        ("log", LogTransformer(offset=1, output_columns=["log_amount"]), ["amount"]),
+        ("missing", MissingCountTransformer("missing_count"), ["amount", "duration"]),
+    ], verbose_feature_names_out=False).set_output(transform="pandas")),
+])
+```
+
+Fit the classifier and calibrator on their respective training partitions
+outside the inference graph. With scikit-learn >=1.6, wrap those fitted estimators
+in `FrozenEstimator` to protect them against accidental refitting:
+
+```python
+from sklearn.frozen import FrozenEstimator
+from sklearn.pipeline import Pipeline
+from pier_ds_utils.estimator import PredictProbaSelector, ProbabilityClipClassifier
+from pier_ds_utils.frame_transformer import LogitTransformer
+
+# fitted_features, fitted_preprocessing, fitted_classifier and fitted_sigmoid
+# are fitted separately; the sigmoid expects log odds of positive probability.
+inference = Pipeline([
+    ("features", fitted_features),
+    ("preprocessing", fitted_preprocessing),
+    ("probability", PredictProbaSelector(FrozenEstimator(fitted_classifier), column=1)),
+    ("logit", LogitTransformer()),
+    ("calibration", ProbabilityClipClassifier(FrozenEstimator(fitted_sigmoid))),
+])
+probability = inference.predict_proba(input_frame)[:, 1]
+decision = probability >= threshold  # Policy chosen outside the inference graph.
+```
+
+Use matching class order when selecting a probability column. Missing values,
+interval boundaries and numerical clipping are explicit parameters, so these
+choices can be validated and serialized with the model. Stateless transformations
+do not learn from scoring data. `get_feature_names_out`, cloning and parameter
+updates are supported by these components and the extended existing transformers.
+
 ## Usage
 
 First, import the library:
